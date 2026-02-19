@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 500">
+  <!-- Flame Background -->
+  <path d="M250 480c-70-20-130-90-130-180 0-60 40-110 80-150-30 40-50 90-40 130 20-60 80-140 80-220 30 50 90 120 90 200 0 100-80 200-80 220z" fill="#FF5722"/>
+  <path d="M250 460c-50-20-90-70-90-140 0-40 30-80 60-110-20 30-30 60-20 90 20-50 60-100 60-160 20 40 60 90 60 150 0 70-50 150-70 170z" fill="#FFC107"/>
+  
+  <!-- Text FA -->
+  <text x="50%" y="65%" font-family="Arial, sans-serif" font-weight="900" font-size="220" text-anchor="middle" fill="#0D47A1" stroke="white" stroke-width="10">FA</text>
+</svg>
