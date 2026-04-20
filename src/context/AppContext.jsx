@@ -1,6 +1,9 @@
 import React, { createContext, useContext, useEffect, useReducer } from 'react';
 import { db } from '../firebase';
-import { doc, onSnapshot, setDoc } from 'firebase/firestore';
+import {
+    doc, onSnapshot, setDoc, collection,
+    writeBatch, getDoc, updateDoc, deleteDoc, increment
+} from 'firebase/firestore';
 
 // Data Models (JSDoc for reference)
 /**
@@ -13,51 +16,27 @@ import { doc, onSnapshot, setDoc } from 'firebase/firestore';
  * @property {Array<{foodId: string, quantity: number, name: string, cost: number}>} [items] - Only for purchases
  */
 
-/**
- * @typedef {Object} User
- * @property {string} id
- * @property {string} name
- * @property {string} type - 'student' | 'teacher'
- * @property {string} [grade] - Only for students
- * @property {string} [department] - Only for teachers
- * @property {number} balance - Positive means debt
- */
-
-/**
- * @typedef {Object} FoodItem
- * @property {string} id
- * @property {string} name
- * @property {number} cost
- * @property {string} category
- */
-
-/**
- * @typedef {Object} SystemUser
- * @property {string} id
- * @property {string} username
- * @property {string} password
- * @property {string} name
- * @property {'admin' | 'staff' | 'parent'} role
- */
-
 const STORAGE_KEY = 'student_control_app_data';
+const APP_VERSION = '1.1.0-Subcollections'; // Major version bump
 
 const initialState = {
-    users: [], // Students and Teachers (Clients)
+    users: [],
     foodItems: [],
     transactions: [],
-    systemUsers: [], // Staff who can login
-    currentUser: null, // Logged in user
-    _updatedAt: 0 // Timestamp for sync conflict resolution
+    systemUsers: [],
+    pendingPayments: [],
+    currentUser: null,
+    _updatedAt: Date.now(),
+    _logs: []
 };
 
-// Lazy Initialization: Load from LocalStorage if available immediately
+// Lazy Initialization from LocalStorage (Fast UX)
 const getInitialState = () => {
     try {
         const saved = localStorage.getItem(STORAGE_KEY);
         if (saved) {
             const parsed = JSON.parse(saved);
-            return { ...initialState, ...parsed, _isRemoteUpdate: true }; // Treat as remote so we don't auto-save immediately
+            return { ...initialState, ...parsed };
         }
     } catch (e) {
         console.error("Failed to load local storage", e);
@@ -69,102 +48,49 @@ const AppContext = createContext(initialState);
 
 const reducer = (state, action) => {
     switch (action.type) {
-        case 'SYNC_DATA':
-            // FROM CLOUD: Update data but PRESERVE currentUser and local UI state
+        // GRANULAR SYNC FROM FIRESTORE
+        case 'SYNC_COLLECTION':
+            const { key, data } = action.payload;
             return {
                 ...state,
-                users: action.payload.users || state.users,
-                foodItems: action.payload.foodItems || state.foodItems,
-                transactions: action.payload.transactions || state.transactions,
-                systemUsers: action.payload.systemUsers || state.systemUsers,
-                // Critical: Ensure currentUser is NEVER overwritten by cloud sync
-                currentUser: state.currentUser,
-                _isRemoteUpdate: true
+                [key]: data,
+                _updatedAt: Date.now()
             };
 
         case 'LOAD_DATA':
-            // FROM LOCAL IMPORT: Treat as "Remote" update so we don't immediately echo it back to Cloud.
-            // We only want to save if the user *changes* something after loading.
             return {
                 ...state,
-                ...action.payload,
-                systemUsers: action.payload.systemUsers || state.systemUsers,
-                _isRemoteUpdate: true // FIXED: Changed from false to true to prevent overwrite loop
+                ...action.payload
             };
 
-        // --- AUTH & SYSTEM USERS ---
+        // --- AUTH & SYSTEM USERS (UI State) ---
         case 'LOGIN':
-            return {
-                ...state,
-                currentUser: action.payload,
-                _isRemoteUpdate: false
-            };
+            return { ...state, currentUser: action.payload };
         case 'LOGOUT':
+            return { ...state, currentUser: null };
+
+        // LOCAL OPTIMISTIC UPDATES (Optional, but keeping for smooth UI)
+        case 'ADD_USER_LOCAL':
+            return { ...state, users: [...state.users, action.payload] };
+        case 'UPDATE_USER_LOCAL':
+            return { ...state, users: state.users.map(u => u.id === action.payload.id ? action.payload : u) };
+        case 'DELETE_USER_LOCAL':
+            return { ...state, users: state.users.filter(u => u.id !== action.payload) };
+
+        case 'ADD_TRANSACTION_LOCAL':
+            // Only update transactions optimistically, let Firestore onSnapshot handle the user balance atomic updates.
             return {
                 ...state,
-                currentUser: null,
-                _isRemoteUpdate: false
-            };
-        case 'ADD_SYSTEM_USER':
-            return { ...state, systemUsers: [...state.systemUsers, action.payload], _isRemoteUpdate: false };
-        case 'UPDATE_SYSTEM_USER':
-            return {
-                ...state,
-                systemUsers: state.systemUsers.map(u => u.id === action.payload.id ? action.payload : u),
-                _isRemoteUpdate: false
-            };
-        case 'DELETE_SYSTEM_USER':
-            return { ...state, systemUsers: state.systemUsers.filter(u => u.id !== action.payload), _isRemoteUpdate: false };
-
-        // --- CLIENTS (STUDENTS/TEACHERS) ---
-        case 'ADD_USER':
-            return { ...state, users: [...state.users, action.payload], _isRemoteUpdate: false };
-
-        case 'UPDATE_USER':
-            return {
-                ...state,
-                users: state.users.map(u => u.id === action.payload.id ? action.payload : u),
-                _isRemoteUpdate: false
+                transactions: [action.payload, ...state.transactions]
             };
 
-        case 'DELETE_USER':
-            return { ...state, users: state.users.filter(u => u.id !== action.payload), _isRemoteUpdate: false };
+        case 'ADD_LOG':
+            return { ...state, _logs: [action.payload, ...state._logs].slice(0, 10) };
 
-        case 'ADD_FOOD':
-            return { ...state, foodItems: [...state.foodItems, action.payload], _isRemoteUpdate: false };
-
-        case 'UPDATE_FOOD':
-            return {
-                ...state,
-                foodItems: state.foodItems.map(f => f.id === action.payload.id ? action.payload : f),
-                _isRemoteUpdate: false
-            };
-
-        case 'DELETE_FOOD':
-            return { ...state, foodItems: state.foodItems.filter(f => f.id !== action.payload), _isRemoteUpdate: false };
-
-        case 'ADD_TRANSACTION':
-            // When adding a transaction, we also need to update the user's balance
-            const { userId, amount, type } = action.payload;
-            const userIndex = state.users.findIndex(u => u.id === userId);
-            if (userIndex === -1) return state;
-
-            const updatedUser = { ...state.users[userIndex] };
-            if (type === 'purchase') {
-                updatedUser.balance += amount;
-            } else if (type === 'payment') {
-                updatedUser.balance -= amount;
-            }
-
-            const updatedUsers = [...state.users];
-            updatedUsers[userIndex] = updatedUser;
-
-            return {
-                ...state,
-                users: updatedUsers,
-                transactions: [action.payload, ...state.transactions],
-                _isRemoteUpdate: false
-            };
+        case 'HARD_RESET':
+            localStorage.removeItem(STORAGE_KEY);
+            window.location.reload();
+            return state;
 
         default:
             return state;
@@ -176,139 +102,276 @@ const reducer = (state, action) => {
 
 export const AppProvider = ({ children }) => {
     const [state, dispatch] = useReducer(reducer, initialState, getInitialState);
+    const [saveStatus, setSaveStatus] = React.useState('saved');
+    const [lastError, setLastError] = React.useState(null);
 
-    const [saveStatus, setSaveStatus] = React.useState('saved'); // 'saved', 'saving', 'error'
-
-    // Initial Load & Real-time Sync with Firebase
+    // --- 1. MIGRATION LOGIC (Monolith to Sub-collections) ---
     useEffect(() => {
-        const docRef = doc(db, "schools", "faeats");
+        const checkMigration = async () => {
+            try {
+                const schoolDocRef = doc(db, "schools", "faeats");
+                const schoolSnap = await getDoc(schoolDocRef);
 
-        const unsubscribe = onSnapshot(docRef, (docSnap) => {
-            if (docSnap.exists()) {
-                const data = docSnap.data();
+                if (schoolSnap.exists()) {
+                    const data = schoolSnap.data();
+                    if (data._migratedV1) {
+                        dispatch({ type: 'ADD_LOG', payload: 'MIGRACIÓN: Ya completada en Nube' });
+                        return;
+                    }
 
-                // Initialize default admin if systemUsers is empty in Cloud
-                // Critical Fix: Ensure this happens immediately to prevent "missing admin" state
-                if (!data.systemUsers || data.systemUsers.length === 0) {
-                    console.warn("No systemUsers found in cloud. Injecting default admin.");
-                    data.systemUsers = [{
-                        id: 'admin-default',
-                        username: 'admin',
-                        password: 'admin',
-                        name: 'ADMIN PRINCIPAL',
-                        role: 'admin'
-                    }];
+                    dispatch({ type: 'ADD_LOG', payload: 'MIGRACIÓN: Iniciando...' });
+                    const batch = writeBatch(db);
+
+                    // Migrating Collections
+                    const collections = ['users', 'transactions', 'foodItems', 'systemUsers'];
+                    collections.forEach(collKey => {
+                        const items = data[collKey] || [];
+                        items.forEach(item => {
+                            const itemRef = doc(collection(db, "schools", "faeats", collKey), item.id);
+                            batch.set(itemRef, item);
+                        });
+                    });
+
+                    // Mark as migrated
+                    batch.update(schoolDocRef, { _migratedV1: true, _migrationDate: Date.now() });
+
+                    await batch.commit();
+                    dispatch({ type: 'ADD_LOG', payload: 'MIGRACIÓN: Exitosa' });
+                } else {
+                    dispatch({ type: 'ADD_LOG', payload: 'NUBE: Doc base no existe (Instalación nueva)' });
                 }
-
-                dispatch({ type: 'SYNC_DATA', payload: data });
-                setSaveStatus('saved'); // Confirmed sync
-                console.log("Data synced from Firebase Cloud");
-            } else {
-                console.log("No such document! Initializing with default admin...");
-                const defaultData = {
-                    users: [],
-                    foodItems: [],
-                    transactions: [],
-                    systemUsers: [{
-                        id: 'admin-default',
-                        username: 'admin',
-                        password: 'admin',
-                        name: 'ADMIN PRINCIPAL',
-                        role: 'admin'
-                    }]
-                };
-
-                // Dispatch locally immediately
-                dispatch({ type: 'SYNC_DATA', payload: defaultData });
-
-                // Force save to Cloud immediately to create the document
-                setDoc(docRef, defaultData, { merge: true }).then(() => {
-                    console.log("Default database created in Cloud");
-                }).catch(err => console.error("Error creating default DB:", err));
+            } catch (err) {
+                console.error("Migration failed:", err);
+                dispatch({ type: 'ADD_LOG', payload: `ERROR MIGRACIÓN: ${err.message}` });
+                setLastError(`Migración: ${err.message}`);
             }
-        }, (error) => {
-            console.error("Firebase sync error:", error);
-            setSaveStatus('error');
-            // Fallback to local storage (Read-only backup)
-            const savedData = localStorage.getItem(STORAGE_KEY);
-            if (savedData) {
-                dispatch({ type: 'LOAD_DATA', payload: JSON.parse(savedData) });
-            }
-        });
-
-        // Cleanup listener on unmount
-        return () => unsubscribe();
+        };
+        checkMigration();
     }, []);
 
-    // Save to Firebase (Cloud) and Local Storage (Backup) on change
+    // --- 2. GRANULAR LISTENERS ---
     useEffect(() => {
-        // Don't save if state is still initial/loading
+        dispatch({ type: 'ADD_LOG', payload: 'SYNC: Conectando...' });
+        const collections = [
+            { key: 'users', path: 'users' },
+            { key: 'transactions', path: 'transactions' },
+            { key: 'foodItems', path: 'foodItems' },
+            { key: 'systemUsers', path: 'systemUsers' },
+            { key: 'pendingPayments', path: 'pendingPayments' }
+        ];
+
+        const unsubscribes = collections.map(coll => {
+            return onSnapshot(collection(db, "schools", "faeats", coll.path), (snapshot) => {
+                const data = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
+
+                // Sort transactions by date descending
+                if (coll.key === 'transactions') {
+                    data.sort((a, b) => new Date(b.date) - new Date(a.date));
+                }
+
+                dispatch({ type: 'SYNC_COLLECTION', payload: { key: coll.key, data } });
+                dispatch({ type: 'ADD_LOG', payload: `SYNC: ${coll.key} (${data.length})` });
+                setSaveStatus('saved');
+            }, (err) => {
+                console.error(`Error syncing ${coll.key}:`, err);
+                dispatch({ type: 'ADD_LOG', payload: `ERROR ${coll.key}: ${err.message}` });
+                setSaveStatus('error');
+                setLastError(`Error en ${coll.key}: ${err.message}`);
+            });
+        });
+
+        return () => unsubscribes.forEach(unsub => unsub());
+    }, []);
+
+    // --- 3. LOCAL STORAGE SYNC (Fast Reload) ---
+    useEffect(() => {
         if (state === initialState) return;
-
-        // If this change came from the Cloud, don't echo it back!
-        if (state._isRemoteUpdate) {
-            return;
-        }
-
-        const dataToSave = {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
             users: state.users,
             foodItems: state.foodItems,
             transactions: state.transactions,
             systemUsers: state.systemUsers,
-            _updatedAt: Date.now() // Always update timestamp on save
-        };
-
-        const dataString = JSON.stringify(dataToSave);
-
-        // OPTIMIZATION: Check if data actually changed before verifying local storage or cloud
-        // This prevents 'LOGIN' or other UI states from triggering a database write loop
-        const lastSaved = localStorage.getItem(STORAGE_KEY);
-        if (lastSaved === dataString) {
-            // Data hasn't changed, just return. 
-            // Unless we are in 'error' state, we might want to retry? 
-            // For now, assume if local storage matches, we are good.
-            if (saveStatus !== 'error') return;
-        }
-
-        // Local Storage (Instant Backup)
-        localStorage.setItem(STORAGE_KEY, dataString);
-
-        setSaveStatus('saving');
-
-        // Firebase Cloud (Debounced)
-        const timeoutId = setTimeout(async () => {
-            try {
-                // ADDED TIMEOUT RACE: If Firebase takes > 10s, treat as error
-                const savePromise = setDoc(doc(db, "schools", "faeats"), dataToSave, { merge: true });
-                const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 10000));
-
-                await Promise.race([savePromise, timeoutPromise]);
-
-                console.log("Auto-saved to Firebase");
-                setSaveStatus('saved');
-            } catch (error) {
-                console.error("Auto-save to Cloud failed", error);
-                setSaveStatus('error');
-            }
-        }, 500); // 500ms debounce
-
-        return () => clearTimeout(timeoutId);
+            _updatedAt: state._updatedAt
+        }));
     }, [state]);
 
-    // Context Actions
-    const addUser = (user) => dispatch({ type: 'ADD_USER', payload: user });
-    const updateUser = (user) => dispatch({ type: 'UPDATE_USER', payload: user });
-    const deleteUser = (userId) => dispatch({ type: 'DELETE_USER', payload: userId });
+    // --- 4. CLOUD ACTIONS (Direct Firestore Writes) ---
+    const cloudAction = async (taskName, promise) => {
+        setSaveStatus('saving');
+        dispatch({ type: 'ADD_LOG', payload: `NUBE: ${taskName}...` });
+        try {
+            await promise;
+            dispatch({ type: 'ADD_LOG', payload: `NUBE: ${taskName} OK` });
+            setSaveStatus('saved');
+            return true;
+        } catch (error) {
+            console.error(`Action ${taskName} failed:`, error);
+            dispatch({ type: 'ADD_LOG', payload: `ERROR: ${error.message.substring(0, 15)}` });
+            setSaveStatus('error');
+            setLastError(error.message);
+            alert(`Hubo un error (${taskName}): ${error.message}`);
+            return false;
+        }
+    };
 
-    const addFood = (food) => dispatch({ type: 'ADD_FOOD', payload: food });
-    const updateFood = (food) => dispatch({ type: 'UPDATE_FOOD', payload: food });
-    const deleteFood = (foodId) => dispatch({ type: 'DELETE_FOOD', payload: foodId });
+    const addUser = (user) =>
+        cloudAction('Nuevo Alumno', setDoc(doc(db, "schools", "faeats", "users", user.id), user));
 
-    const addTransaction = (transaction) => dispatch({ type: 'ADD_TRANSACTION', payload: transaction });
+    const updateUser = (user) =>
+        cloudAction('Actualizar Alumno', setDoc(doc(db, "schools", "faeats", "users", user.id), user));
 
-    // Auth Actions
+    const deleteUser = (userId) =>
+        cloudAction('Borrar Alumno', deleteDoc(doc(db, "schools", "faeats", "users", userId)));
+
+    const addFood = (food) =>
+        cloudAction('Nuevo Platillo', setDoc(doc(db, "schools", "faeats", "foodItems", food.id), food));
+
+    const updateFood = (food) =>
+        cloudAction('Actualizar Platillo', setDoc(doc(db, "schools", "faeats", "foodItems", food.id), food));
+
+    const deleteFood = (foodId) =>
+        cloudAction('Borrar Platillo', deleteDoc(doc(db, "schools", "faeats", "foodItems", foodId)));
+
+    const addTransaction = async (transaction) => {
+        // Transactions need an atomic update to student balance
+        const userRef = doc(db, "schools", "faeats", "users", transaction.userId);
+        const txRef = doc(db, "schools", "faeats", "transactions", transaction.id);
+
+        // Optimistic UI for extreme speed (Optional)
+        dispatch({ type: 'ADD_TRANSACTION_LOCAL', payload: transaction });
+
+        return cloudAction('Transacción', (async () => {
+            const batch = writeBatch(db);
+            
+            const balanceChange = transaction.type === 'purchase' ? transaction.amount : -transaction.amount;
+
+            batch.set(txRef, transaction);
+            batch.update(userRef, { balance: increment(balanceChange) });
+            await batch.commit();
+        })());
+    };
+
+    const deleteTransaction = async (txId) => {
+        const tx = state.transactions.find(t => t.id === txId);
+        if (!tx) {
+            alert("No se encontró la transacción en memoria. Recarga la página.");
+            return;
+        }
+
+        return cloudAction('Borrar Tx', (async () => {
+            const batch = writeBatch(db);
+            const user = state.users.find(u => u.id === tx.userId);
+            
+            if (user) {
+                const userRef = doc(db, "schools", "faeats", "users", tx.userId);
+                const val = Number(tx.amount) || 0;
+                const balanceChange = tx.type === 'purchase' ? -val : val;
+                
+                // Using update instead of set to respect firestore default rules 
+                batch.update(userRef, { balance: increment(balanceChange) });
+            }
+
+            batch.delete(doc(db, "schools", "faeats", "transactions", txId));
+            await batch.commit();
+        })());
+    };
+
+    const addTransactionsBulk = async (transactions) => {
+        if (!transactions || transactions.length === 0) return;
+
+        // Optimistic UI for extreme speed (Optional)
+        transactions.forEach(tx => dispatch({ type: 'ADD_TRANSACTION_LOCAL', payload: tx }));
+
+        return cloudAction('Transacciones Múltiples', (async () => {
+            const batch = writeBatch(db);
+            // Assumes all transactions belong to the same user (for multi-day checkout)
+            const userRef = doc(db, "schools", "faeats", "users", transactions[0].userId);
+            
+            let totalAmount = 0;
+            transactions.forEach(tx => {
+                const txRef = doc(db, "schools", "faeats", "transactions", tx.id);
+                batch.set(txRef, tx);
+                totalAmount += (tx.type === 'purchase' ? tx.amount : -tx.amount);
+            });
+
+            batch.update(userRef, { balance: increment(totalAmount) });
+            await batch.commit();
+        })());
+    };
+
+    const clearTransactionsAndDebts = async () => {
+        return cloudAction('Limpiar Sistema', (async () => {
+            let currentBatch = writeBatch(db);
+            let chunks = [currentBatch];
+            let operationCount = 0;
+
+            const incrementCount = () => {
+                operationCount++;
+                if (operationCount >= 490) { // Keep under 500 limit
+                    currentBatch = writeBatch(db);
+                    chunks.push(currentBatch);
+                    operationCount = 0;
+                }
+            };
+
+            // 1. Delete all transactions
+            for (const tx of state.transactions) {
+                const txRef = doc(db, "schools", "faeats", "transactions", tx.id);
+                currentBatch.delete(txRef);
+                incrementCount();
+            }
+
+            // 2. Reset all user balances to 0 safely
+            for (const user of state.users) {
+                const userRef = doc(db, "schools", "faeats", "users", user.id);
+                currentBatch.update(userRef, { balance: 0 });
+                incrementCount();
+            }
+
+            // Commit all batches
+            await Promise.all(chunks.map(b => b.commit()));
+        })());
+    };
+
+    const addSystemUser = (user) =>
+        cloudAction('Nuevo Staff', setDoc(doc(db, "schools", "faeats", "systemUsers", user.id), user));
+
+    const updateSystemUser = (user) =>
+        cloudAction('Actualizar Staff', setDoc(doc(db, "schools", "faeats", "systemUsers", user.id), user));
+
+    const deleteSystemUser = (userId) =>
+        cloudAction('Borrar Staff', deleteDoc(doc(db, "schools", "faeats", "systemUsers", userId)));
+
+    const restoreData = async (data) => {
+        return cloudAction('Restaurar Respaldo', (async () => {
+            const batch = writeBatch(db);
+
+            // Clear existing if necessary? 
+            // Better: Just overwrite with what's in the backup.
+            const collections = ['users', 'transactions', 'foodItems', 'systemUsers'];
+            collections.forEach(collKey => {
+                const items = data[collKey] || [];
+                items.forEach(item => {
+                    const itemRef = doc(collection(db, "schools", "faeats", collKey), item.id);
+                    batch.set(itemRef, item);
+                });
+            });
+
+            await batch.commit();
+            // Local state will update via listeners automatically.
+        })());
+    };
+
+    const addPendingPayment = (payment) =>
+        cloudAction('Subir Comprobante', setDoc(doc(db, "schools", "faeats", "pendingPayments", payment.id), payment));
+
+    const updatePendingPayment = (payment) =>
+        cloudAction('Actualizar Pago', setDoc(doc(db, "schools", "faeats", "pendingPayments", payment.id), payment));
+
+    const deletePendingPayment = (paymentId) =>
+        cloudAction('Borrar Pago', deleteDoc(doc(db, "schools", "faeats", "pendingPayments", paymentId)));
+
     const login = (username, password) => {
-        // Simple authentication check
         const user = state.systemUsers.find(u => u.username === username && u.password === password);
         if (user) {
             dispatch({ type: 'LOGIN', payload: user });
@@ -319,19 +382,26 @@ export const AppProvider = ({ children }) => {
 
     const logout = () => dispatch({ type: 'LOGOUT' });
 
-    const addSystemUser = (user) => dispatch({ type: 'ADD_SYSTEM_USER', payload: user });
-    const updateSystemUser = (user) => dispatch({ type: 'UPDATE_SYSTEM_USER', payload: user });
-    const deleteSystemUser = (userId) => dispatch({ type: 'DELETE_SYSTEM_USER', payload: userId });
-
     return (
         <AppContext.Provider value={{
             state,
-            saveStatus, // Expose status
+            saveStatus,
+            lastError,
+            version: APP_VERSION,
             addUser, updateUser, deleteUser,
             addFood, updateFood, deleteFood,
-            addTransaction,
-            loadData: (data) => dispatch({ type: 'LOAD_DATA', payload: data }),
-            login, logout, addSystemUser, updateSystemUser, deleteSystemUser
+            addTransaction, addTransactionsBulk, deleteTransaction,
+            clearTransactionsAndDebts,
+            addPendingPayment, updatePendingPayment, deletePendingPayment,
+            login, logout, addSystemUser, updateSystemUser, deleteSystemUser,
+            restoreData,
+            stats: {
+                users: state.users.length,
+                transactions: state.transactions.length,
+                updatedAt: new Date(state._updatedAt || 0).toLocaleString(),
+                logs: state._logs
+            },
+            hardReset: () => dispatch({ type: 'HARD_RESET' })
         }}>
             {children}
         </AppContext.Provider>

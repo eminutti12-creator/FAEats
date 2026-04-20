@@ -2,10 +2,19 @@ import React, { useState, useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useAppStore } from '../context/AppContext';
 import { Button, Input, Card, Select } from '../components/ui';
-import { Plus, Trash2, ShoppingCart, CreditCard, Coffee, User, UtensilsCrossed, Edit2 } from 'lucide-react';
+import { Plus, Trash2, ShoppingCart, CreditCard, Coffee, User, UtensilsCrossed, Edit2, Wallet as WalletIcon } from 'lucide-react';
+import { initMercadoPago, Wallet } from '@mercadopago/sdk-react';
+
+// Initialize Mercado Pago with your Public Key
+// Standard way in Vite is using import.meta.env
+if (import.meta.env.VITE_MP_PUBLIC_KEY) {
+    initMercadoPago(import.meta.env.VITE_MP_PUBLIC_KEY);
+} else {
+    console.warn("Mercado Pago Public Key not found in Environment Variables.");
+}
 
 const Cafeteria = () => {
-    const { state, addFood, updateFood, deleteFood, addTransaction } = useAppStore();
+    const { state, addFood, updateFood, deleteFood, addTransaction, addTransactionsBulk } = useAppStore();
     const location = useLocation();
     const [activeTab, setActiveTab] = useState('pos'); // 'pos' | 'menu' | 'payment'
 
@@ -18,6 +27,14 @@ const Cafeteria = () => {
         }
     }, [location.pathname]);
 
+    // UUID generator safe for all contexts
+    const generateId = () => {
+        if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+            return crypto.randomUUID();
+        }
+        return Date.now().toString(36) + Math.random().toString(36).substr(2);
+    };
+
     // POS State
     const [selecteduserId, setSelectedUserId] = useState('');
     const [cart, setCart] = useState([]); // Array of { foodId, quantity, ...food }
@@ -29,7 +46,25 @@ const Cafeteria = () => {
 
     // Payment State
     const [paymentAmount, setPaymentAmount] = useState('');
-    const [customDate, setCustomDate] = useState(new Date().toISOString().split('T')[0]);
+    const [startDate, setStartDate] = useState(new Date().toISOString().split('T')[0]);
+    const [endDate, setEndDate] = useState(new Date().toISOString().split('T')[0]);
+    const [paymentDate, setPaymentDate] = useState(new Date().toISOString().split('T')[0]);
+
+    // Mercado Pago State
+    const [preferenceId, setPreferenceId] = useState(null);
+    const [isPayerLoading, setIsPayerLoading] = useState(false);
+
+    // Handle Payment Results from Redirect
+    useEffect(() => {
+        const queryParams = new URLSearchParams(location.search);
+        const paymentStatus = queryParams.get('payment');
+        
+        if (paymentStatus === 'success') {
+            alert('¡Pago completado con éxito a través de Mercado Pago!');
+        } else if (paymentStatus === 'failure') {
+            alert('El pago no pudo completarse. Por favor, intenta de nuevo.');
+        }
+    }, [location.search]);
 
     // ... (POS Logic omitted for brevity) ...
 
@@ -50,32 +85,102 @@ const Cafeteria = () => {
 
     const cartTotal = cart.reduce((sum, item) => sum + (item.cost * item.quantity), 0);
 
+    // Calculate number of days selected
+    const getDaysCount = () => {
+        if (!startDate || !endDate) return 1;
+        const start = new Date(`${startDate}T12:00:00`);
+        const end = new Date(`${endDate}T12:00:00`);
+        if (end < start) return 1;
+        
+        const diffTime = Math.abs(end - start);
+        const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1; // +1 to include both start and end days
+        return diffDays;
+    };
+
+    const daysCount = getDaysCount();
+    const finalTotal = cartTotal * daysCount;
+
     const handleCheckout = () => {
         if (!selecteduserId || cart.length === 0) return;
+        if (!startDate || !endDate) return;
 
-        addTransaction({
-            id: crypto.randomUUID(),
-            userId: selecteduserId,
-            date: new Date(customDate).toISOString(),
-            type: 'purchase',
-            amount: cartTotal,
-            items: cart.map(({ id, quantity, name, cost }) => ({ foodId: id, quantity, name, cost }))
-        });
+        const start = new Date(`${startDate}T12:00:00`);
+        const end = new Date(`${endDate}T12:00:00`);
+        
+        if (end < start) {
+            alert('La fecha final no puede ser menor a la inicial.');
+            return;
+        }
+
+        const current = new Date(start);
+        const transactions = [];
+        let dayCounter = 0;
+
+        while (current <= end) {
+            transactions.push({
+                id: `${generateId()}-${dayCounter}`,
+                userId: selecteduserId,
+                date: new Date(current).toISOString(),
+                type: 'purchase',
+                amount: cartTotal,
+                items: cart.map(({ id, quantity, name, cost }) => ({ foodId: id, quantity, name, cost }))
+            });
+            current.setDate(current.getDate() + 1);
+            dayCounter++;
+        }
+
+        addTransactionsBulk(transactions);
 
         setCart([]);
         setSelectedUserId('');
-        alert('¡Compra registrada!');
+        alert(`¡Compra registrada para ${transactions.length} día(s)!`);
+    };
+
+    const handleMercadoPagoPayment = async () => {
+        if (!selecteduserId || cart.length === 0) return;
+        setIsPayerLoading(true);
+
+        try {
+            const response = await fetch('/api/create-preference', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    items: cart.map(item => ({
+                        name: item.name,
+                        quantity: item.quantity * daysCount,
+                        cost: item.cost
+                    })),
+                    external_reference: selecteduserId,
+                    payer: {
+                        name: selectedUser?.name,
+                        // email: selectedUser?.email // if available
+                    }
+                })
+            });
+
+            const data = await response.json();
+            if (data.id) {
+                setPreferenceId(data.id);
+            } else {
+                throw new Error(data.message || 'Error al crear la preferencia de pago');
+            }
+        } catch (error) {
+            console.error('MP Integration Error:', error);
+            alert('Error al conectar con Mercado Pago: ' + error.message);
+        } finally {
+            setIsPayerLoading(false);
+        }
     };
 
     // --- Payment Logic ---
     const handlePayment = (e) => {
         e.preventDefault();
-        if (!selecteduserId || !paymentAmount) return;
+        if (!selecteduserId || !paymentAmount || !paymentDate) return;
 
         addTransaction({
-            id: crypto.randomUUID(),
+            id: generateId(),
             userId: selecteduserId,
-            date: new Date(customDate).toISOString(),
+            date: new Date(`${paymentDate}T12:00:00`).toISOString(),
             type: 'payment',
             amount: parseFloat(paymentAmount),
         });
@@ -100,7 +205,7 @@ const Cafeteria = () => {
             alert('Artículo actualizado correctamente.');
         } else {
             addFood({
-                id: crypto.randomUUID(),
+                id: generateId(),
                 name: foodForm.name,
                 cost: parseFloat(foodForm.cost),
                 category: foodForm.category
@@ -118,6 +223,11 @@ const Cafeteria = () => {
         setIsManualCategory(!['Food', 'Drink', 'Snack'].includes(food.category));
     };
 
+    const isParent = state.currentUser?.role === 'parent';
+    const selectableUsers = isParent 
+        ? state.users.filter(u => u.parentId === state.currentUser?.id)
+        : state.users;
+
     const selectedUser = state.users.find(u => u.id === selecteduserId);
 
     return (
@@ -131,12 +241,16 @@ const Cafeteria = () => {
                     <Button variant={activeTab === 'pos' ? 'primary' : 'ghost'} onClick={() => setActiveTab('pos')}>
                         <ShoppingCart size={18} /> Punto de Venta
                     </Button>
-                    <Button variant={activeTab === 'payment' ? 'primary' : 'ghost'} onClick={() => setActiveTab('payment')}>
-                        <CreditCard size={18} /> Pagos
-                    </Button>
-                    <Button variant={activeTab === 'menu' ? 'primary' : 'ghost'} onClick={() => setActiveTab('menu')}>
-                        <Coffee size={18} /> Menú
-                    </Button>
+                    {!isParent && (
+                        <>
+                            <Button variant={activeTab === 'payment' ? 'primary' : 'ghost'} onClick={() => setActiveTab('payment')}>
+                                <CreditCard size={18} /> Pagos
+                            </Button>
+                            <Button variant={activeTab === 'menu' ? 'primary' : 'ghost'} onClick={() => setActiveTab('menu')}>
+                                <Coffee size={18} /> Menú
+                            </Button>
+                        </>
+                    )}
                 </div>
             </div>
 
@@ -177,19 +291,27 @@ const Cafeteria = () => {
                     {/* Right Column: Cart & Checkout */}
                     <Card title="Orden Actual" className="h-fit">
                         <div className="space-y-4">
-                            <Input
-                                label="Fecha de la Orden"
-                                type="date"
-                                value={customDate}
-                                onChange={e => setCustomDate(e.target.value)}
-                            />
+                            <div className="grid grid-cols-2 gap-4">
+                                <Input
+                                    label="Fecha Inicial"
+                                    type="date"
+                                    value={startDate}
+                                    onChange={e => setStartDate(e.target.value)}
+                                />
+                                <Input
+                                    label="Fecha Final"
+                                    type="date"
+                                    value={endDate}
+                                    onChange={e => setEndDate(e.target.value)}
+                                />
+                            </div>
                             <Select
-                                label="Seleccionar Usuario"
+                                label={isParent ? "Seleccionar Hijo/a" : "Seleccionar Usuario"}
                                 value={selecteduserId}
                                 onChange={e => setSelectedUserId(e.target.value)}
                                 options={[
-                                    { value: '', label: 'Selecciona un usuario...' },
-                                    ...state.users.map(u => ({ value: u.id, label: `${u.name} (${u.type === 'student' ? 'Estudiante' : 'Maestro'})` }))
+                                    { value: '', label: isParent ? 'Selecciona un hijo...' : 'Selecciona un usuario...' },
+                                    ...selectableUsers.map(u => ({ value: u.id, label: `${u.name} (${u.type === 'student' ? 'Estudiante' : 'Maestro'})` }))
                                 ]}
                             />
 
@@ -219,17 +341,53 @@ const Cafeteria = () => {
                             </div>
 
                             <div className="border-t border-gray-100 pt-4">
+                                {daysCount > 1 && (
+                                    <div className="flex justify-between items-center text-sm text-gray-500 mb-2">
+                                        <span>Total por día ({daysCount} días)</span>
+                                        <span>${cartTotal.toFixed(2)}</span>
+                                    </div>
+                                )}
                                 <div className="flex justify-between items-center text-lg font-bold mb-4">
-                                    <span>Total</span>
-                                    <span>${cartTotal.toFixed(2)}</span>
+                                    <span>{daysCount > 1 ? 'Total Acumulado' : 'Total'}</span>
+                                    <span className={daysCount > 1 ? 'text-blue-600' : ''}>${finalTotal.toFixed(2)}</span>
                                 </div>
-                                <Button
-                                    className="w-full"
-                                    onClick={handleCheckout}
-                                    disabled={!selecteduserId || cart.length === 0}
-                                >
-                                    Confirmar Compra
-                                </Button>
+                                <div className="space-y-2">
+                                    <Button
+                                        className="w-full"
+                                        onClick={handleCheckout}
+                                        disabled={!selecteduserId || cart.length === 0}
+                                    >
+                                        Confirmar Compra (A cuenta)
+                                    </Button>
+
+                                    {/* Mercado Pago Integration */}
+                                    {preferenceId ? (
+                                        <div className="animate-in fade-in zoom-in duration-300">
+                                            <Wallet 
+                                                initialization={{ preferenceId }} 
+                                                customization={{ texts: { valueProp: 'smart_option' } }}
+                                            />
+                                            <Button 
+                                                variant="ghost" 
+                                                size="sm" 
+                                                className="w-full mt-1 text-xs"
+                                                onClick={() => setPreferenceId(null)}
+                                            >
+                                                Cancelar pago digital
+                                            </Button>
+                                        </div>
+                                    ) : (
+                                        <Button
+                                            variant="outline"
+                                            className="w-full bg-blue-50 border-blue-200 text-blue-700 hover:bg-blue-100 flex items-center justify-center gap-2"
+                                            onClick={handleMercadoPagoPayment}
+                                            disabled={!selecteduserId || cart.length === 0 || isPayerLoading}
+                                        >
+                                            <WalletIcon size={18} />
+                                            {isPayerLoading ? 'Procesando...' : 'Pagar ahora (Mercado Pago)'}
+                                        </Button>
+                                    )}
+                                </div>
                             </div>
                         </div>
                     </Card>
@@ -243,8 +401,8 @@ const Cafeteria = () => {
                             <Input
                                 type="date"
                                 label="Fecha del Pago"
-                                value={customDate}
-                                onChange={e => setCustomDate(e.target.value)}
+                                value={paymentDate}
+                                onChange={e => setPaymentDate(e.target.value)}
                             />
                             <Select
                                 label="Seleccionar Usuario"

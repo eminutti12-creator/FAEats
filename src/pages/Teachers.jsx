@@ -1,14 +1,24 @@
 import React, { useState } from 'react';
 import { useAppStore } from '../context/AppContext';
 import { Button, Input, Card } from '../components/ui';
-import { Plus, Trash2, Search } from 'lucide-react';
+import { Plus, Trash2, Search, Edit2 } from 'lucide-react';
 
 const Teachers = () => {
     const { state, addUser, updateUser, deleteUser } = useAppStore();
+    
+    // UUID generator safe for all contexts
+    const generateId = () => {
+        if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+            return crypto.randomUUID();
+        }
+        return Date.now().toString(36) + Math.random().toString(36).substr(2);
+    };
+
     const [isFormOpen, setIsFormOpen] = useState(false);
     const [formData, setFormData] = useState({ name: '', department: '' });
     const [editingId, setEditingId] = useState(null);
     const [filter, setFilter] = useState('');
+    const [deleteConfirmId, setDeleteConfirmId] = useState(null);
 
     const teachers = state.users.filter(u => u.type === 'teacher');
     const filteredTeachers = teachers.filter(t =>
@@ -32,7 +42,7 @@ const Teachers = () => {
             alert('Maestro actualizado correctamente.');
         } else {
             addUser({
-                id: crypto.randomUUID(),
+                id: generateId(),
                 name: formData.name,
                 department: formData.department,
                 type: 'teacher',
@@ -59,9 +69,14 @@ const Teachers = () => {
             return;
         }
 
-        if (window.confirm('¿Seguro que deseas eliminar a este maestro?')) {
-            deleteUser(id);
+        if (deleteConfirmId !== id) {
+            setDeleteConfirmId(id);
+            setTimeout(() => setDeleteConfirmId(null), 3000);
+            return;
         }
+
+        deleteUser(id);
+        setDeleteConfirmId(null);
     };
 
     return (
@@ -135,8 +150,8 @@ const Teachers = () => {
                                     <button onClick={() => handleEdit(teacher)} className="p-1 text-gray-400 hover:text-blue-500 transition-colors">
                                         <Edit2 size={16} />
                                     </button>
-                                    <button onClick={() => handleDelete(teacher.id)} className="p-1 text-gray-400 hover:text-red-500 transition-colors">
-                                        <Trash2 size={16} />
+                                    <button onClick={() => handleDelete(teacher.id)} className={`p-1 rounded transition-colors ${deleteConfirmId === teacher.id ? 'bg-red-500 text-white' : 'text-gray-400 hover:text-red-500'}`}>
+                                        {deleteConfirmId === teacher.id ? <span className="text-xs font-bold px-1">¿Seguro?</span> : <Trash2 size={16} />}
                                     </button>
                                 </div>
                             </div>

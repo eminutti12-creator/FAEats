@@ -5,10 +5,20 @@ import { Plus, Trash2, Edit2, Search } from 'lucide-react';
 
 const Students = () => {
     const { state, addUser, updateUser, deleteUser } = useAppStore();
+
+    // UUID generator safe for all contexts
+    const generateId = () => {
+        if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+            return crypto.randomUUID();
+        }
+        return Date.now().toString(36) + Math.random().toString(36).substr(2);
+    };
+
     const [isFormOpen, setIsFormOpen] = useState(false);
     const [formData, setFormData] = useState({ name: '', grade: '', matricula: '', parentId: '' });
     const [editingId, setEditingId] = useState(null);
     const [filter, setFilter] = useState('');
+    const [deleteConfirmId, setDeleteConfirmId] = useState(null);
 
     const students = state.users.filter(u => u.type === 'student');
     const parents = state.systemUsers.filter(u => u.role === 'parent').map(p => ({ value: p.id, label: p.name }));
@@ -45,7 +55,7 @@ const Students = () => {
             alert('Alumno actualizado correctamente.');
         } else {
             addUser({
-                id: crypto.randomUUID(),
+                id: generateId(),
                 name: formData.name,
                 grade: formData.grade,
                 matricula: formData.matricula,
@@ -79,9 +89,14 @@ const Students = () => {
             return;
         }
 
-        if (window.confirm('¿Seguro que deseas eliminar a este alumno?')) {
-            deleteUser(id);
+        if (deleteConfirmId !== id) {
+            setDeleteConfirmId(id);
+            setTimeout(() => setDeleteConfirmId(null), 3000);
+            return;
         }
+
+        deleteUser(id);
+        setDeleteConfirmId(null);
     };
 
     return (
@@ -170,8 +185,8 @@ const Students = () => {
                                     <button onClick={() => handleEdit(student)} className="p-1 text-gray-400 hover:text-blue-500 transition-colors">
                                         <Edit2 size={16} />
                                     </button>
-                                    <button onClick={() => handleDelete(student.id)} className="p-1 text-gray-400 hover:text-red-500 transition-colors">
-                                        <Trash2 size={16} />
+                                    <button onClick={() => handleDelete(student.id)} className={`p-1 rounded transition-colors ${deleteConfirmId === student.id ? 'bg-red-500 text-white' : 'text-gray-400 hover:text-red-500'}`}>
+                                        {deleteConfirmId === student.id ? <span className="text-xs font-bold px-1">¿Seguro?</span> : <Trash2 size={16} />}
                                     </button>
                                 </div>
                             </div>

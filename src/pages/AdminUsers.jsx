@@ -1,37 +1,27 @@
 import React, { useState } from 'react';
 import { useAppStore } from '../context/AppContext';
 import { Button, Input, Card, Select } from '../components/ui';
-import { Trash2, Edit2, UserPlus, Shield, User } from 'lucide-react';
+import { Trash2, Edit2, UserPlus, Shield, User, GraduationCap } from 'lucide-react';
 
 const AdminUsers = () => {
-    const { state, addSystemUser, updateSystemUser, deleteSystemUser, loadData } = useAppStore();
+    const { state, addSystemUser, updateSystemUser, deleteSystemUser } = useAppStore();
+    
+    // UUID generator safe for all contexts
+    const generateId = () => {
+        if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+            return crypto.randomUUID();
+        }
+        return Date.now().toString(36) + Math.random().toString(36).substr(2);
+    };
+
     const [isFormOpen, setIsFormOpen] = useState(false);
-    const [formData, setFormData] = useState({ name: '', username: '', password: '', role: 'staff', email: '' });
+    const [formData, setFormData] = useState({ name: '', username: '', password: '', role: 'staff', email: '', teacherId: '' });
     const [editingId, setEditingId] = useState(null);
     const [testStatus, setTestStatus] = useState(null); // 'testing', 'success', 'error'
+    const [deleteConfirmId, setDeleteConfirmId] = useState(null);
 
-    // Manual Force Sync: Pushes current state to Cloud even if it was a "remote update"
-    const handleForceSync = async () => {
-        if (!window.confirm("¿Estás seguro? Esto forzará que los datos que ves AHORA MISMO se guarden en la nube, sobrescribiendo cualquier otra cosa. Úsalo solo si ves tus datos correctos aquí pero no en otros lados.")) return;
+    const users = state?.users || [];
 
-        // We trigger a dummy update to force a save
-        // Actually, we can just toggle a dummy value or use a dedicated action.
-        // Let's use a non-destructive update to the current user or admin
-        const admin = state.systemUsers.find(u => u.username === 'admin');
-        if (admin) {
-            // Updating a user triggers the reducer, which will update the state, which triggers useEffect save
-            updateSystemUser({ ...admin, _timestamp: Date.now() });
-            alert("Sincronización forzada iniciada. Revisa el indicador 'Guardando...'");
-        } else {
-            // Fallback if no admin found, just use dispatch to trigger a state change?
-            // Or force save directly? Actually AppContext doesn't expose setDoc directly easily.
-            // We can just add a dummy system user and remove it? No.
-            // Best way: Update the current user.
-            if (state.currentUser) {
-                updateSystemUser({ ...state.currentUser, _timestamp: Date.now() });
-            }
-        }
-    };
 
     const handleTestConnection = async () => {
         setTestStatus('testing');
@@ -74,18 +64,25 @@ const AdminUsers = () => {
             }
 
             addSystemUser({
-                id: crypto.randomUUID(),
+                id: generateId(),
                 ...formData
             });
         }
 
-        setFormData({ name: '', username: '', password: '', role: 'staff', email: '' });
+        setFormData({ name: '', username: '', password: '', role: 'staff', email: '', teacherId: '' });
         setEditingId(null);
         setIsFormOpen(false);
     };
 
     const handleEdit = (user) => {
-        setFormData({ name: user.name, username: user.username, password: user.password, role: user.role, email: user.email || '' });
+        setFormData({ 
+            name: user.name, 
+            username: user.username, 
+            password: user.password, 
+            role: user.role, 
+            email: user.email || '',
+            teacherId: user.teacherId || ''
+        });
         setEditingId(user.id);
         setIsFormOpen(true);
     };
@@ -101,9 +98,14 @@ const AdminUsers = () => {
             return;
         }
 
-        if (window.confirm('¿Seguro que deseas eliminar este usuario?')) {
-            deleteSystemUser(id);
+        if (deleteConfirmId !== id) {
+            setDeleteConfirmId(id);
+            setTimeout(() => setDeleteConfirmId(null), 3000);
+            return;
         }
+
+        deleteSystemUser(id);
+        setDeleteConfirmId(null);
     };
 
     return (
@@ -116,9 +118,6 @@ const AdminUsers = () => {
                 <div className="flex gap-2">
                     <Button variant="outline" onClick={handleTestConnection} disabled={testStatus === 'testing'}>
                         {testStatus === 'testing' ? 'Probando...' : testStatus === 'success' ? '✔ Red OK' : testStatus === 'error' ? '⚠ Error' : 'Probar Red'}
-                    </Button>
-                    <Button variant="secondary" onClick={handleForceSync} title="Forzar guardado en nube">
-                        ☁ Forzar Sync
                     </Button>
                     <Button onClick={() => setIsFormOpen(!isFormOpen)}>
                         <UserPlus size={20} />
@@ -159,9 +158,22 @@ const AdminUsers = () => {
                             options={[
                                 { value: 'staff', label: 'Personal (Cajero/Vendedor)' },
                                 { value: 'admin', label: 'Administrador (Acceso Total)' },
-                                { value: 'parent', label: 'Padre/Tutor (Solo Ver Hijos)' }
+                                { value: 'parent', label: 'Padre/Tutor (Solo Ver Hijos)' },
+                                { value: 'teacher', label: 'Maestro (Ver Mi Saldo)' }
                             ]}
                         />
+
+                        {formData.role === 'teacher' && (
+                            <Select
+                                label="Vincular a Registro de Maestro"
+                                value={formData.teacherId}
+                                onChange={e => setFormData({ ...formData, teacherId: e.target.value })}
+                                options={[
+                                    { value: '', label: 'Seleccionar maestro...' },
+                                    ...users.filter(u => u.type === 'teacher').map(t => ({ value: t.id, label: t.name }))
+                                ]}
+                            />
+                        )}
 
                         {/* Campo de Correo - Visible especialmente para Padres */}
                         <div className="md:col-span-2">
@@ -179,7 +191,7 @@ const AdminUsers = () => {
                             {editingId && (
                                 <Button type="button" variant="ghost" onClick={() => {
                                     setEditingId(null);
-                                    setFormData({ name: '', username: '', password: '', role: 'staff', email: '' });
+                                    setFormData({ name: '', username: '', password: '', role: 'staff', email: '', teacherId: '' });
                                     setIsFormOpen(false);
                                 }}>
                                     Cancelar
@@ -194,13 +206,13 @@ const AdminUsers = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {state.systemUsers?.map(user => (
                     <Card key={user.id} className="hover:shadow-md transition-shadow relative overflow-hidden">
-                        <div className={`absolute top-0 right-0 p-2 ${user.role === 'admin' ? 'bg-orange-100 text-orange-600' : user.role === 'parent' ? 'bg-purple-100 text-purple-600' : 'bg-blue-50 text-blue-600'} rounded-bl-lg text-xs font-bold uppercase tracking-wider`}>
-                            {user.role === 'admin' ? 'Administrador' : user.role === 'parent' ? 'Padre/Tutor' : 'Personal'}
+                        <div className={`absolute top-0 right-0 p-2 ${user.role === 'admin' ? 'bg-orange-100 text-orange-600' : user.role === 'parent' ? 'bg-purple-100 text-purple-600' : user.role === 'teacher' ? 'bg-green-100 text-green-600' : 'bg-blue-50 text-blue-600'} rounded-bl-lg text-xs font-bold uppercase tracking-wider`}>
+                            {user.role === 'admin' ? 'Administrador' : user.role === 'parent' ? 'Padre/Tutor' : user.role === 'teacher' ? 'Maestro' : 'Personal'}
                         </div>
 
                         <div className="flex items-center gap-4 mb-4">
-                            <div className={`h-12 w-12 rounded-full flex items-center justify-center text-white font-bold text-xl ${user.role === 'admin' ? 'bg-orange-500' : user.role === 'parent' ? 'bg-purple-500' : 'bg-blue-500'}`}>
-                                {user.role === 'admin' ? <Shield size={20} /> : user.role === 'parent' ? <User size={20} /> : <User size={20} />}
+                            <div className={`h-12 w-12 rounded-full flex items-center justify-center text-white font-bold text-xl ${user.role === 'admin' ? 'bg-orange-500' : user.role === 'parent' ? 'bg-purple-500' : user.role === 'teacher' ? 'bg-green-500' : 'bg-blue-500'}`}>
+                                {user.role === 'admin' ? <Shield size={20} /> : user.role === 'parent' ? <User size={20} /> : user.role === 'teacher' ? <GraduationCap size={20} /> : <User size={20} />}
                             </div>
                             <div>
                                 <h3 className="font-bold text-lg text-gray-900">{user.name}</h3>
@@ -217,8 +229,8 @@ const AdminUsers = () => {
                                 <button onClick={() => handleEdit(user)} className="p-1 text-gray-400 hover:text-blue-500 transition-colors">
                                     <Edit2 size={16} />
                                 </button>
-                                <button onClick={() => handleDelete(user.id)} className="p-1 text-gray-400 hover:text-red-500 transition-colors">
-                                    <Trash2 size={16} />
+                                <button onClick={() => handleDelete(user.id)} className={`p-1 rounded transition-colors ${deleteConfirmId === user.id ? 'bg-red-500 text-white' : 'text-gray-400 hover:text-red-500'}`}>
+                                    {deleteConfirmId === user.id ? <span className="text-xs font-bold px-1">¿Seguro?</span> : <Trash2 size={16} />}
                                 </button>
                             </div>
                         </div>

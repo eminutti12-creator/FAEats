@@ -12,6 +12,7 @@ import Reports from './pages/Reports';
 import FeesPage from './pages/FeesPage';
 import AdminUsers from './pages/AdminUsers';
 import ParentDashboard from './pages/ParentDashboard';
+import TeacherDashboard from './pages/TeacherDashboard';
 
 function App() {
   const { state } = useAppStore();
@@ -22,9 +23,12 @@ function App() {
     if (!state.currentUser && window.location.pathname !== '/login') {
       navigate('/login');
     }
-    // Redirect parent to parent portal if they try to access main dashboard
+    // Redirect parent/teacher to their portals if they try to access main dashboard
     if (state.currentUser?.role === 'parent' && window.location.pathname === '/') {
       navigate('/parent-portal');
+    }
+    if (state.currentUser?.role === 'teacher' && window.location.pathname === '/') {
+      navigate('/teacher-portal');
     }
   }, [state.currentUser, navigate]);
 
@@ -49,6 +53,7 @@ function App() {
         <Route path="/inventory" element={<Cafeteria />} />
         <Route path="/reports" element={<Reports />} />
         <Route path="/parent-portal" element={<ParentDashboard />} />
+        <Route path="/teacher-portal" element={<TeacherDashboard />} />
         <Route path="/users" element={<AdminUsers />} />
         <Route path="*" element={<div style={{ color: 'red', fontSize: '24px', padding: '20px' }}>ERROR 404: Ruta no encontrada</div>} />
       </Routes>
